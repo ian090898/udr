@@ -13,10 +13,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"reflect"
-	"strconv"
 	"strings"
 
+	jsonpatch "github.com/evanphx/json-patch"
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
 
@@ -79,7 +80,9 @@ func (p *Processor) GetApplicationDataPfdsFromDBProcedure(c *gin.Context, pfdsAp
 		matchedPfds, err = mongoapi.RestfulAPIGetMany(db.APPDATA_PFD_DB_COLLECTION_NAME, filter)
 		if err != nil {
 			logger.DataRepoLog.Errorf("getApplicationDataPfdsFromDB err: %+v", err)
-			c.JSON(http.StatusOK, nil)
+			problemDetails := util.ProblemDetailsSystemFailure("Failed to query PFD application data")
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+			c.JSON(int(problemDetails.Status), problemDetails)
 			return
 		}
 	} else {
@@ -92,6 +95,24 @@ func (p *Processor) GetApplicationDataPfdsFromDBProcedure(c *gin.Context, pfdsAp
 		}
 	}
 	c.JSON(http.StatusOK, matchedPfds)
+}
+
+// getPolicyDataForNotification decodes the stored representation before comparing
+// fragments. A missing document is allowed only when reading before an upsert.
+func (p *Processor) getPolicyDataForNotification(
+	collName string, filter bson.M, value interface{}, allowMissing bool,
+) *models.ProblemDetails {
+	data, pd := p.GetDataFromDB(collName, filter)
+	if pd != nil {
+		if allowMissing && pd.Status == http.StatusNotFound {
+			return nil
+		}
+		return pd
+	}
+	if err := json.Unmarshal(util.MapToByte(data), value); err != nil {
+		return util.ProblemDetailsSystemFailure("Invalid stored policy data")
+	}
+	return nil
 }
 
 func (p *Processor) PolicyDataBdtDataBdtReferenceIdDeleteProcedure(
@@ -123,6 +144,13 @@ func (p *Processor) PolicyDataBdtDataBdtReferenceIdPutProcedure(
 	putData["bdtReferenceId"] = bdtReferenceId
 	filter := bson.M{"bdtReferenceId": bdtReferenceId}
 
+	var original models.Udr_DR_BdtData
+	if pd := p.getPolicyDataForNotification(collName, filter, &original, true); pd != nil {
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+
 	existed, err := mongoapi.RestfulAPIPutOne(collName, filter, putData)
 	if err != nil {
 		logger.DataRepoLog.Errorf("putApplicationDataIndividualPfdToDB err: %+v", err)
@@ -133,7 +161,15 @@ func (p *Processor) PolicyDataBdtDataBdtReferenceIdPutProcedure(
 	}
 
 	if existed {
-		PreHandlePolicyDataChangeNotification("", bdtReferenceId, bdtData)
+		// RestfulAPIPutOne uses $set, so omitted fields can remain in the DB.
+		// Compare the stored result rather than treating them as removals.
+		var modified models.Udr_DR_BdtData
+		if pd := p.getPolicyDataForNotification(collName, filter, &modified, false); pd != nil {
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+			c.JSON(int(pd.Status), pd)
+			return
+		}
+		PreHandlePolicyDataChangeNotification("", bdtReferenceId, modified, original)
 	}
 	c.JSON(http.StatusCreated, putData)
 }
@@ -143,7 +179,9 @@ func (p *Processor) PolicyDataBdtDataGetProcedure(c *gin.Context, collName strin
 	bdtDataArray, err := mongoapi.RestfulAPIGetMany(collName, filter)
 	if err != nil {
 		logger.DataRepoLog.Errorf("PolicyDataBdtDataGetProcedure err: %+v", err)
-		c.JSON(http.StatusOK, nil)
+		problemDetails := util.ProblemDetailsSystemFailure("Failed to query BDT policy data")
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+		c.JSON(int(problemDetails.Status), problemDetails)
 		return
 	}
 	c.JSON(http.StatusOK, bdtDataArray)
@@ -175,12 +213,111 @@ func (p *Processor) PolicyDataSponsorConnectivityDataSponsorIdGetProcedure(c *gi
 	c.JSON(http.StatusOK, data)
 }
 
+func policySubscriptionMissingIE(param string) *models.ProblemDetails {
+	pd := util.ProblemDetailsMalformedReqSyntax(param + " is required")
+	pd.Cause = "MANDATORY_IE_MISSING"
+	pd.InvalidParams = []models.InvalidParam{{Param: param, Reason: "is required"}}
+	return pd
+}
+
+// TS 29.504 table 6.1.8-1: partial notifications (10), operator-specific
+// map notifications (13), and excluded-property notifications (18).
+func validatePolicyDataSubscription(
+	subscription *models.Udr_DR_PolicyDataSubscription,
+) (openapi.SupportedFeature, *models.ProblemDetails) {
+	if subscription.NotificationUri == "" {
+		return nil, policySubscriptionMissingIE("/notificationUri")
+	}
+	if subscription.MonitoredResourceUris == nil {
+		return nil, policySubscriptionMissingIE("/monitoredResourceUris")
+	}
+	requested, err := openapi.NewSupportedFeature(subscription.SupportedFeatures)
+	if err != nil {
+		return nil, util.ProblemDetailsMalformedReqSyntax("invalid supportedFeatures: " + err.Error())
+	}
+	supported := openapi.SupportedFeature{0x00, 0x12, 0x00}
+	// ExcludeNotification requires OpSpecDataMapNotification.
+	if requested.GetFeature(13) {
+		supported[0] = 0x02
+	}
+	negotiated := supported.NegotiateWith(requested)
+	if len(subscription.MonResItems) > 0 && !negotiated.GetFeature(10) {
+		return nil, util.ProblemDetailsMalformedReqSyntax(
+			"monResItems requires ConditionalSubscriptionwithPartialNotification")
+	}
+	if len(subscription.ExcludedResItems) > 0 && !negotiated.GetFeature(18) {
+		return nil, util.ProblemDetailsMalformedReqSyntax(
+			"excludedResItems requires ConditionalSubscriptionWithExcludeNotification " +
+				"and OpSpecDataMapNotification")
+	}
+	if (negotiated.GetFeature(10) || negotiated.GetFeature(18)) && subscription.NotifId == "" {
+		return nil, policySubscriptionMissingIE("/notifId")
+	}
+	callback, err := url.Parse(subscription.NotificationUri)
+	if err != nil || callback.Host == "" || (callback.Scheme != "http" && callback.Scheme != "https") ||
+		len(subscription.MonitoredResourceUris) == 0 {
+		return nil, util.ProblemDetailsMalformedReqSyntax(
+			"a valid callback URI and nonempty monitoredResourceUris are required")
+	}
+	for _, uri := range subscription.MonitoredResourceUris {
+		if !policyResourceMatches(uri, uri) ||
+			strings.Contains(strings.TrimSuffix(uri, "/"), "/policy-data/subs-to-notify") {
+			return nil, util.ProblemDetailsMalformedReqSyntax(
+				fmt.Sprintf("invalid monitored policy resource URI %q", uri))
+		}
+	}
+	for _, resources := range [][]models.Udr_DR_ResourceItem{subscription.MonResItems, subscription.ExcludedResItems} {
+		for _, resource := range resources {
+			inScope := false
+			for _, uri := range subscription.MonitoredResourceUris {
+				if policyResourceMatches(resource.MonResourceUri, uri) {
+					inScope = true
+					break
+				}
+			}
+			if !inScope || len(resource.Items) == 0 {
+				return nil, util.ProblemDetailsMalformedReqSyntax("invalid policy fragment scope")
+			}
+			for _, item := range resource.Items {
+				if _, err := policyItemTokens(item); err != nil {
+					return nil, util.ProblemDetailsMalformedReqSyntax(err.Error())
+				}
+			}
+		}
+	}
+	for _, excluded := range subscription.ExcludedResItems {
+		if !isOperatorSpecificDataResource(excluded.MonResourceUri) {
+			return nil, util.ProblemDetailsMalformedReqSyntax("excludedResItems is only applicable to OperatorSpecificData")
+		}
+		for _, monitored := range subscription.MonResItems {
+			if policyResourceMatches(excluded.MonResourceUri, monitored.MonResourceUri) {
+				return nil, util.ProblemDetailsMalformedReqSyntax(
+					"monResItems and excludedResItems must refer to different resources")
+			}
+		}
+	}
+	return negotiated, nil
+}
+
 func (p *Processor) PolicyDataSubsToNotifyPostProcedure(
 	c *gin.Context, PolicyDataSubscription models.Udr_DR_PolicyDataSubscription,
 ) {
 	udrSelf := udr_context.GetSelf()
 
-	newSubscriptionID := strconv.Itoa(udrSelf.PolicyDataSubscriptionIDGenerator)
+	if PolicyDataSubscription.SupportedFeatures == "" {
+		pd := policySubscriptionMissingIE("/supportedFeatures")
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	features, pd := validatePolicyDataSubscription(&PolicyDataSubscription)
+	if pd != nil {
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	PolicyDataSubscription.SupportedFeatures = features.String()
+
 	target, ok := subscriptionCallbackTargetFromContext(
 		c,
 		models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL,
@@ -190,11 +327,7 @@ func (p *Processor) PolicyDataSubsToNotifyPostProcedure(
 		rejectUnresolvedCallbackTarget(c)
 		return
 	}
-	udrSelf.PolicyDataSubscriptions[newSubscriptionID] = &udr_context.PolicyDataSubscriptionRecord{
-		Subscription:   &PolicyDataSubscription,
-		CallbackTarget: target,
-	}
-	udrSelf.PolicyDataSubscriptionIDGenerator++
+	newSubscriptionID := udrSelf.CreatePolicyDataSubscription(&PolicyDataSubscription, target)
 
 	/* Contains the URI of the newly created resource, according
 	   to the structure: {apiRoot}/subscription-data/subs-to-notify/{subsId} */
@@ -207,14 +340,12 @@ func (p *Processor) PolicyDataSubsToNotifyPostProcedure(
 
 func (p *Processor) PolicyDataSubsToNotifySubsIdDeleteProcedure(c *gin.Context, subsId string) {
 	udrSelf := udr_context.GetSelf()
-	_, ok := udrSelf.PolicyDataSubscriptions[subsId]
-	if !ok {
+	if !udrSelf.DeletePolicyDataSubscription(subsId) {
 		pd := util.ProblemDetailsNotFound("SUBSCRIPTION_NOT_FOUND")
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
 		c.JSON(int(pd.Status), pd)
 		return
 	}
-	delete(udrSelf.PolicyDataSubscriptions, subsId)
 	c.Status(http.StatusNoContent)
 }
 
@@ -222,22 +353,34 @@ func (p *Processor) PolicyDataSubsToNotifySubsIdPutProcedure(c *gin.Context, sub
 	policyDataSubscription models.Udr_DR_PolicyDataSubscription,
 ) {
 	udrSelf := udr_context.GetSelf()
-	_, ok := udrSelf.PolicyDataSubscriptions[subsId]
+	previous, ok := udrSelf.GetPolicyDataSubscription(subsId)
 	if !ok {
 		pd := util.ProblemDetailsNotFound("SUBSCRIPTION_NOT_FOUND")
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
 		c.JSON(int(pd.Status), pd)
 		return
 	}
+	// Optional features remain applicable until a new negotiation changes them
+	// (TS 29.500 6.6.2); omitting the field in PUT does not disable them.
+	if policyDataSubscription.SupportedFeatures == "" {
+		policyDataSubscription.SupportedFeatures = previous.SupportedFeatures
+	}
+	features, pd := validatePolicyDataSubscription(&policyDataSubscription)
+	if pd != nil {
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	if policyDataSubscription.SupportedFeatures != "" {
+		policyDataSubscription.SupportedFeatures = features.String()
+	}
 
-	record := udrSelf.PolicyDataSubscriptions[subsId]
-	if record == nil {
+	if !udrSelf.PutPolicyDataSubscription(subsId, &policyDataSubscription) {
 		pd := util.ProblemDetailsNotFound("SUBSCRIPTION_NOT_FOUND")
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
 		c.JSON(int(pd.Status), pd)
 		return
 	}
-	record.Subscription = &policyDataSubscription
 	c.JSON(http.StatusOK, policyDataSubscription)
 }
 
@@ -270,28 +413,90 @@ func (p *Processor) PolicyDataUesUeIdOperatorSpecificDataGetProcedure(c *gin.Con
 	c.JSON(http.StatusOK, operatorSpecificDataContainerMap)
 }
 
+// Operator-specific data is stored under a wrapper that is not part of the
+// API resource. Read that map for JSON Patch and notification comparison.
+func (p *Processor) getOperatorSpecificDataForNotification(
+	collName string, filter bson.M, allowMissing bool,
+) (map[string]models.Udr_DR_OperatorSpecificDataContainer, *models.ProblemDetails) {
+	var stored struct {
+		Data map[string]models.Udr_DR_OperatorSpecificDataContainer `json:"operatorSpecificDataContainerMap"`
+	}
+	if pd := p.getPolicyDataForNotification(collName, filter, &stored, allowMissing); pd != nil {
+		return nil, pd
+	}
+	return stored.Data, nil
+}
+
 func (p *Processor) PolicyDataUesUeIdOperatorSpecificDataPatchProcedure(c *gin.Context, collName string, ueId string,
 	patchItem []models.PatchItem,
 ) {
 	filter := bson.M{"ueId": ueId}
-
+	original, pd := p.getOperatorSpecificDataForNotification(collName, filter, false)
+	if pd != nil {
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
 	patchJSON, err := json.Marshal(patchItem)
 	if err != nil {
-		logger.DataRepoLog.Errorf("PolicyDataUesUeIdOperatorSpecificDataPatchProcedure err: %+v", err)
-		pd := util.ProblemDetailsModifyNotAllowed("")
+		pd = util.ProblemDetailsMalformedReqSyntax(err.Error())
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
 		c.JSON(int(pd.Status), pd)
 		return
 	}
-
-	if err := mongoapi.RestfulAPIJSONPatchExtend(collName, filter, patchJSON,
-		"operatorSpecificDataContainerMap"); err != nil {
-		logger.DataRepoLog.Errorf("PolicyDataUesUeIdOperatorSpecificDataPatchProcedure err: %+v", err)
-		pd := util.ProblemDetailsModifyNotAllowed("")
+	patch, err := jsonpatch.DecodePatch(patchJSON)
+	if err != nil {
+		pd = util.ProblemDetailsMalformedReqSyntax(err.Error())
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
 		c.JSON(int(pd.Status), pd)
 		return
 	}
+	patchTarget := original
+	if patchTarget == nil {
+		patchTarget = map[string]models.Udr_DR_OperatorSpecificDataContainer{}
+	}
+	data, err := json.Marshal(patchTarget)
+	if err != nil {
+		pd = util.ProblemDetailsSystemFailure(err.Error())
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	data, err = patch.Apply(data)
+	if err != nil {
+		pd = util.ProblemDetailsModifyNotAllowed(err.Error())
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	var patched map[string]models.Udr_DR_OperatorSpecificDataContainer
+	if err := json.Unmarshal(data, &patched); err != nil {
+		pd = util.ProblemDetailsMalformedReqSyntax(err.Error())
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	if patched == nil {
+		pd = util.ProblemDetailsMalformedReqSyntax("operator-specific data must be a JSON object")
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	if _, err := mongoapi.RestfulAPIPutOne(collName, filter,
+		map[string]interface{}{"ueId": ueId, "operatorSpecificDataContainerMap": patched}); err != nil {
+		logger.DataRepoLog.Errorf("PolicyDataUesUeIdOperatorSpecificDataPatchProcedure err: %+v", err)
+		pd = util.ProblemDetailsSystemFailure("Failed to update operator-specific data")
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	modified, pd := p.getOperatorSpecificDataForNotification(collName, filter, false)
+	if pd != nil {
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	PreHandlePolicyDataChangeNotification(ueId, "", modified, original)
 	c.Status(http.StatusNoContent)
 }
 
@@ -303,10 +508,28 @@ func (p *Processor) PolicyDataUesUeIdOperatorSpecificDataPutProcedure(c *gin.Con
 	putData := map[string]interface{}{"operatorSpecificDataContainerMap": OperatorSpecificDataContainer}
 	putData["ueId"] = ueId
 
+	original, pd := p.getOperatorSpecificDataForNotification(collName, filter, true)
+	if pd != nil {
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+
 	_, err := mongoapi.RestfulAPIPutOne(collName, filter, putData)
 	if err != nil {
 		logger.DataRepoLog.Errorf("PolicyDataUesUeIdOperatorSpecificDataPutProcedure err: %+v", err)
+		problemDetails := util.ProblemDetailsSystemFailure("Failed to update operator-specific data")
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+		c.JSON(int(problemDetails.Status), problemDetails)
+		return
 	}
+	modified, pd := p.getOperatorSpecificDataForNotification(collName, filter, false)
+	if pd != nil {
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	PreHandlePolicyDataChangeNotification(ueId, "", modified, original)
 	c.Status(http.StatusOK)
 }
 
@@ -323,39 +546,50 @@ func (p *Processor) PolicyDataUesUeIdSmDataGetProcedure(
 		return
 	}
 
-	hex_snssai := util.SnssaiModelsToHex(snssai)
-	found := false
-	smPolicySnssaiDatas, ok := smPolicyData["smPolicySnssaiData"].(map[string]interface{})
-	if !ok {
-		pd := util.ProblemDetailsNotFound("DATA_NOT_FOUND")
+	var smPolicyDataResp models.Udr_DR_SmPolicyData
+	if err := json.Unmarshal(util.MapToByte(smPolicyData), &smPolicyDataResp); err != nil {
+		pd := util.ProblemDetailsSystemFailure("Invalid stored SM policy data")
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
 		c.JSON(int(pd.Status), pd)
 		return
 	}
-	for cmpSnssai, v := range smPolicySnssaiDatas {
-		if !strings.EqualFold(cmpSnssai, hex_snssai) {
-			continue
-		}
-		smPolicySnssaiData, ok := v.(map[string]interface{})
-		if !ok {
+	entries := make(map[string]models.Udr_DR_SmPolicySnssaiData, len(smPolicyDataResp.SmPolicySnssaiData))
+	found := false
+	var err error
+	for _, entry := range smPolicyDataResp.SmPolicySnssaiData {
+		if entry.Snssai == nil {
+			err = fmt.Errorf("SM policy entry is missing snssai")
 			break
 		}
-		smPolicyDnnDatas, ok := smPolicySnssaiData["smPolicyDnnData"].(map[string]interface{})
-		if !ok {
+		var key string
+		key, err = openapi.SnssaiModelsToMapKey(*entry.Snssai)
+		if err != nil {
 			break
 		}
-
-		for cmpDnn := range smPolicyDnnDatas {
-			if strings.EqualFold(cmpDnn, util.EscapeDnn(dnn)) {
-				found = true
-				break
+		if previous, ok := entries[key]; ok &&
+			(!reflect.DeepEqual(previous.SmPolicyDnnData, entry.SmPolicyDnnData) ||
+				!reflect.DeepEqual(previous.UeSliceMbr, entry.UeSliceMbr)) {
+			err = fmt.Errorf("conflicting SM policy entries for %q", key)
+			break
+		}
+		entries[key] = entry
+		if openapi.SnssaiEqualFold(*entry.Snssai, snssai) {
+			for cmpDnn := range entry.SmPolicyDnnData {
+				if strings.EqualFold(cmpDnn, util.EscapeDnn(dnn)) {
+					found = true
+					break
+				}
 			}
 		}
-
-		if found {
-			break
-		}
 	}
+	if err != nil {
+		logger.DataRepoLog.Warnln(err)
+		pd := util.ProblemDetailsSystemFailure("Invalid stored SM policy S-NSSAI data")
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	smPolicyDataResp.SmPolicySnssaiData = entries
 	if !found {
 		pd := util.ProblemDetailsNotFound("DATA_NOT_FOUND")
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
@@ -363,11 +597,6 @@ func (p *Processor) PolicyDataUesUeIdSmDataGetProcedure(
 		return
 	}
 
-	var smPolicyDataResp models.Udr_DR_SmPolicyData
-	err := json.Unmarshal(util.MapToByte(smPolicyData), &smPolicyDataResp)
-	if err != nil {
-		logger.DataRepoLog.Warnln(err)
-	}
 	tmpSmPolicySnssaiData := make(map[string]models.Udr_DR_SmPolicySnssaiData)
 	for snssai, snssaiData := range smPolicyDataResp.SmPolicySnssaiData {
 		tmpSmPolicyDnnData := make(map[string]models.Udr_DR_SmPolicyDnnData)
@@ -383,6 +612,10 @@ func (p *Processor) PolicyDataUesUeIdSmDataGetProcedure(
 	usageMonDataMapArray, err := mongoapi.RestfulAPIGetMany("policyData.ues.smData.usageMonData", filter)
 	if err != nil {
 		logger.DataRepoLog.Errorf("PolicyDataUesUeIdSmDataGetProcedure err: %+v", err)
+		problemDetails := util.ProblemDetailsSystemFailure("Failed to query SM policy usage monitoring data")
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+		c.JSON(int(problemDetails.Status), problemDetails)
+		return
 	}
 
 	if !reflect.DeepEqual(usageMonDataMapArray, []map[string]interface{}{}) {
@@ -404,6 +637,25 @@ func (p *Processor) PolicyDataUesUeIdSmDataPatchProcedure(c *gin.Context, collNa
 ) {
 	filter := bson.M{"ueId": ueId}
 
+	usageMonDataBefore, err := mongoapi.RestfulAPIGetMany(collName, filter)
+	if err != nil {
+		pd := util.ProblemDetailsSystemFailure("Failed to query SM policy usage monitoring data")
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	var originalUsageMonData []models.Udr_DR_UsageMonData
+	if err := json.Unmarshal(util.MapArrayToByte(usageMonDataBefore), &originalUsageMonData); err != nil {
+		pd := util.ProblemDetailsSystemFailure("Invalid stored usage monitoring data")
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	originalUmData := make(map[string]models.Udr_DR_UsageMonData, len(originalUsageMonData))
+	for _, data := range originalUsageMonData {
+		originalUmData[data.LimitId] = data
+	}
+
 	successAll := true
 	for k, usageMonData := range UsageMonData {
 		limitId := k
@@ -412,22 +664,29 @@ func (p *Processor) PolicyDataUesUeIdSmDataPatchProcedure(c *gin.Context, collNa
 			successAll = false
 		} else {
 			var usageMonData models.Udr_DR_UsageMonData
-			usageMonDataBsonM, pd := p.GetDataFromDB(collName, filter)
-			if pd != nil && pd.Status == http.StatusInternalServerError {
+			usageMonDataBsonM, pd := p.GetDataFromDB(collName, filterTmp)
+			if pd != nil {
 				logger.DataRepoLog.Errorf("PolicyDataUesUeIdSmDataPatchProcedure err: %s", pd.Detail)
 				c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
 				c.JSON(int(pd.Status), pd)
 				return
 			}
 			if err := json.Unmarshal(util.MapToByte(usageMonDataBsonM), &usageMonData); err != nil {
-				logger.DataRepoLog.Warnln(err)
+				pd := util.ProblemDetailsSystemFailure("Invalid stored usage monitoring data")
+				c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+				c.JSON(int(pd.Status), pd)
+				return
 			}
-			PreHandlePolicyDataChangeNotification(ueId, limitId, usageMonData)
+			var originalUsageMon interface{}
+			if orig, exists := originalUmData[limitId]; exists {
+				originalUsageMon = orig
+			}
+			PreHandlePolicyDataChangeNotification(ueId, limitId, usageMonData, originalUsageMon)
 		}
 	}
 
 	if successAll {
-		smPolicyDataBsonM, pd := p.GetDataFromDB(collName, filter)
+		smPolicyDataBsonM, pd := p.GetDataFromDB("policyData.ues.smData", filter)
 		if pd != nil {
 			logger.DataRepoLog.Errorf("PolicyDataUesUeIdSmDataPatchProcedure err: %s", pd.Detail)
 			c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
@@ -444,6 +703,10 @@ func (p *Processor) PolicyDataUesUeIdSmDataPatchProcedure(c *gin.Context, collNa
 		usageMonDataMapArray, err := mongoapi.RestfulAPIGetMany(collName, filter)
 		if err != nil {
 			logger.DataRepoLog.Errorf("PolicyDataUesUeIdSmDataPatchProcedure err: %+v", err)
+			problemDetails := util.ProblemDetailsSystemFailure("Failed to query SM policy usage monitoring data")
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+			c.JSON(int(problemDetails.Status), problemDetails)
+			return
 		}
 
 		if !reflect.DeepEqual(usageMonDataMapArray, []map[string]interface{}{}) {
@@ -455,9 +718,44 @@ func (p *Processor) PolicyDataUesUeIdSmDataPatchProcedure(c *gin.Context, collNa
 			for _, element := range usageMonDataArray {
 				smPolicyData.UmData[element.LimitId] = element
 			}
+		} else {
+			smPolicyData.UmData = nil
 		}
-		PreHandlePolicyDataChangeNotification(ueId, "", smPolicyData)
+		entries := make(map[string]models.Udr_DR_SmPolicySnssaiData, len(smPolicyData.SmPolicySnssaiData))
+		var keyErr error
+		for _, entry := range smPolicyData.SmPolicySnssaiData {
+			if entry.Snssai == nil {
+				keyErr = fmt.Errorf("SM policy entry is missing snssai")
+				break
+			}
+			var key string
+			key, keyErr = openapi.SnssaiModelsToMapKey(*entry.Snssai)
+			if keyErr != nil {
+				break
+			}
+			if previous, ok := entries[key]; ok &&
+				(!reflect.DeepEqual(previous.SmPolicyDnnData, entry.SmPolicyDnnData) ||
+					!reflect.DeepEqual(previous.UeSliceMbr, entry.UeSliceMbr)) {
+				keyErr = fmt.Errorf("conflicting SM policy entries for %q", key)
+				break
+			}
+			entries[key] = entry
+		}
+		if keyErr != nil {
+			logger.DataRepoLog.Warnln(keyErr)
+			pd := util.ProblemDetailsSystemFailure("Invalid stored SM policy S-NSSAI data")
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+			c.JSON(int(pd.Status), pd)
+			return
+		}
+		smPolicyData.SmPolicySnssaiData = entries
+		// This endpoint only updates usage monitoring data; the other SM policy
+		// fields are unchanged and use the same canonical S-NSSAI keys.
+		originalSmPolicyData := smPolicyData
+		originalSmPolicyData.UmData = originalUmData
+		PreHandlePolicyDataChangeNotification(ueId, "", smPolicyData, originalSmPolicyData)
 		c.Status(http.StatusNoContent)
+		return
 	}
 	pd := util.ProblemDetailsModifyNotAllowed("")
 	c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
@@ -527,6 +825,13 @@ func (p *Processor) PolicyDataUesUeIdUePolicySetPatchProcedure(c *gin.Context, c
 	patchData["ueId"] = ueId
 	filter := bson.M{"ueId": ueId}
 
+	var original models.Udr_DR_UePolicySet
+	if pd := p.getPolicyDataForNotification(collName, filter, &original, true); pd != nil {
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+
 	if err := mongoapi.RestfulAPIMergePatch(collName, filter, patchData); err != nil {
 		logger.DataRepoLog.Errorf("PolicyDataUesUeIdUePolicySetPatchProcedure err: %+v", err)
 		pd := util.ProblemDetailsModifyNotAllowed("")
@@ -550,7 +855,7 @@ func (p *Processor) PolicyDataUesUeIdUePolicySetPatchProcedure(c *gin.Context, c
 		c.JSON(int(pd.Status), pd)
 		return
 	}
-	PreHandlePolicyDataChangeNotification(ueId, "", uePolicySet)
+	PreHandlePolicyDataChangeNotification(ueId, "", uePolicySet, original)
 	c.Status(http.StatusNoContent)
 }
 
