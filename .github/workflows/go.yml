@@ -21,6 +21,9 @@ jobs:
 
     steps:
     - uses: actions/checkout@v6
+      with:
+        fetch-depth: 4
+        persist-credentials: false
 
     - name: Set up Go
       uses: actions/setup-go@v6
@@ -30,5 +33,21 @@ jobs:
     - name: Build
       run: go build -v ./...
 
+    - name: Reproduce missed SUPI-only notification on upstream
+      run: |
+        set -euo pipefail
+        file=internal/sbi/processor/callback.go
+        git show 5c93f906d23361130a204984705822a4d6a56716:"$file" > "$file"
+        if go test -v -count=1 ./internal/sbi/processor -run '^TestCheckInfluenceDataSubscription$/^SUPI-only$' > "$RUNNER_TEMP/before.log" 2>&1; then
+          echo "Expected the original matcher to miss the notification"
+          exit 1
+        fi
+        cat "$RUNNER_TEMP/before.log"
+        grep -F -- '--- FAIL: TestCheckInfluenceDataSubscription/SUPI-only' "$RUNNER_TEMP/before.log"
+        git restore -- "$file"
+
+    - name: Verify fixed matcher and HTTP callbacks
+      run: go test -v -count=1 ./internal/sbi/processor -run '^Test(CheckInfluenceDataSubscription|SendInfluenceDataUpdateNotificationSUPIOnly)$'
+
     - name: Test
-      run: go test -v ./...
+      run: go test -count=1 ./...
